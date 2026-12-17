@@ -116,6 +116,8 @@ public class RESTCatalogAdapter implements RESTCatalogHandler {
             ConfigResponse.builder()
                 .withEndpoints(
                     Arrays.stream(Route.values())
+                        // don't advertise view endpoints when the backend can't serve them
+                        .filter(r -> asViewCatalog != null || !r.isViewRoute())
                         .map(r -> Endpoint.create(r.method().name(), r.resourcePath()))
                         .collect(Collectors.toList()))
                 .build());
@@ -352,6 +354,12 @@ public class RESTCatalogAdapter implements RESTCatalogHandler {
           if (null != asViewCatalog) {
             TableIdentifier ident = viewIdentFromPathVars(vars);
             UpdateTableRequest request = castRequest(UpdateTableRequest.class, requestBody);
+            if (commitLock != null) {
+              try (CommitLock.Handle ignored = commitLock.acquire(ident)) {
+                return castResponse(
+                    responseType, CatalogHandlers.updateView(asViewCatalog, ident, request));
+              }
+            }
             return castResponse(
                 responseType, CatalogHandlers.updateView(asViewCatalog, ident, request));
           }
@@ -376,6 +384,10 @@ public class RESTCatalogAdapter implements RESTCatalogHandler {
         break;
     }
 
+    if (route.isViewRoute()) {
+      throw new UnsupportedOperationException(
+          "Views are not supported by catalog backend " + catalog.getClass().getSimpleName());
+    }
     return null;
   }
 

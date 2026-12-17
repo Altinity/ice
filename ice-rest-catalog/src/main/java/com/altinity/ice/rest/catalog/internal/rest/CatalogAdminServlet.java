@@ -88,9 +88,10 @@ public class CatalogAdminServlet extends HttpServlet {
     CatalogSnapshot snapshot = CatalogAdminService.export(catalog, catalogName, namespace);
     writeJson(response, HttpServletResponse.SC_OK, snapshot);
     logger.info(
-        "Exported {} namespace(s) and {} table(s)",
+        "Exported {} namespace(s), {} table(s) and {} view(s)",
         snapshot.namespaces().size(),
-        snapshot.tables().size());
+        snapshot.tables().size(),
+        snapshot.views() == null ? 0 : snapshot.views().size());
   }
 
   private void handleImport(HttpServletRequest request, HttpServletResponse response)

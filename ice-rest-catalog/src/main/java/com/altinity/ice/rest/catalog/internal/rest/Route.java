@@ -192,6 +192,15 @@ public enum Route {
     return null;
   }
 
+  /** Whether this route operates on views (requires a {@code ViewCatalog} backend). */
+  public boolean isViewRoute() {
+    return switch (this) {
+      case LIST_VIEWS, VIEW_EXISTS, LOAD_VIEW, CREATE_VIEW, UPDATE_VIEW, RENAME_VIEW, DROP_VIEW ->
+          true;
+      default -> false;
+    };
+  }
+
   public Class<? extends RESTRequest> requestClass() {
     return requestClass;
   }
