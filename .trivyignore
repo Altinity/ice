@@ -12,6 +12,9 @@ CVE-2026-102554
 # libbrotli1 - Out-of-Bounds Write (fix available but not yet in distroless)
 CVE-2026-111497
 
+# libc6 (glibc) - fixed in 2.36-9+deb12u15 but not yet in distroless
+CVE-2026-136270
+
 # libexpat1
 CVE-2024-28757
 CVE-2025-59375
