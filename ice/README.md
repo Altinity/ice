@@ -195,6 +195,29 @@ ice list-tables flowers
 ice delete-namespace flowers
 ```
 
+### View Management
+
+Iceberg views store a SQL query (per dialect) plus the schema of its result. `ice` does not
+parse the SQL, so the schema has to be given explicitly (same JSON format as `create-table --schema`).
+
+```shell
+ice create-view flowers.setosa \
+  --dialect=spark \
+  --sql="SELECT sepal_length, petal_length FROM flowers.iris WHERE variety = 'Setosa'" \
+  --schema='[{"name":"sepal_length","type":"double"},{"name":"petal_length","type":"double"}]'
+
+# -p: no-op if the view already exists; --replace: add a new version to an existing view
+ice create-view flowers.setosa --replace --dialect=spark --sql="..." --schema='[...]'
+
+ice list-views flowers
+ice describe-view flowers.setosa
+ice rename-view flowers.setosa flowers.setosa_v2
+ice delete-view flowers.setosa_v2
+```
+
+Views require a catalog backend with view support (etcd, JDBC/SQLite). AWS S3 Tables does not
+support views.
+
 ### Inspect
 
 ```shell

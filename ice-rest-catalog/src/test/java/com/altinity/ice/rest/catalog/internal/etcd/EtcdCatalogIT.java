@@ -46,11 +46,14 @@ import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.NamespaceNotEmptyException;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
+import org.apache.iceberg.exceptions.NoSuchViewException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.inmemory.InMemoryFileIO;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.relocated.com.google.common.collect.Sets;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.view.SQLViewRepresentation;
+import org.apache.iceberg.view.View;
 import org.testcontainers.containers.GenericContainer;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -429,6 +432,161 @@ public class EtcdCatalogIT {
     catalog.kv.delete(prefixKey).get();
     catalog.dropTable(TableIdentifier.of(ns, "t1"));
     catalog.dropNamespace(Namespace.of(ns));
+  }
+
+  private View createView(TableIdentifier identifier, String sql) {
+    return catalog
+        .buildView(identifier)
+        .withSchema(SCHEMA)
+        .withDefaultNamespace(identifier.namespace())
+        .withQuery("spark", sql)
+        .create();
+  }
+
+  @Test
+  public void testViewLifecycle() {
+    String ns = rand();
+    Namespace namespace = Namespace.of(ns);
+    catalog.createNamespace(namespace);
+    TableIdentifier id = TableIdentifier.of(ns, "v1");
+
+    assertThat(catalog.viewExists(id)).isFalse();
+    assertThatThrownBy(() -> catalog.loadView(id)).isInstanceOf(NoSuchViewException.class);
+
+    View created = createView(id, "SELECT id FROM t");
+    assertThat(catalog.viewExists(id)).isTrue();
+    assertThat(catalog.tableExists(id)).isFalse();
+    assertThat(catalog.listViews(namespace)).containsExactly(id);
+    assertThat(catalog.listTables(namespace)).isEmpty();
+
+    View loaded = catalog.loadView(id);
+    assertThat(loaded.uuid()).isEqualTo(created.uuid());
+    assertThat(loaded.schema().asStruct()).isEqualTo(SCHEMA.asStruct());
+    assertThat(((SQLViewRepresentation) loaded.currentVersion().representations().getFirst()).sql())
+        .isEqualTo("SELECT id FROM t");
+
+    assertThatThrownBy(() -> createView(id, "SELECT 1")).isInstanceOf(AlreadyExistsException.class);
+
+    // replace -> new version
+    catalog
+        .buildView(id)
+        .withSchema(SCHEMA)
+        .withDefaultNamespace(namespace)
+        .withQuery("spark", "SELECT id FROM t2")
+        .replace();
+    View replaced = catalog.loadView(id);
+    assertThat(replaced.currentVersion().versionId()).isEqualTo(2);
+    assertThat(
+            ((SQLViewRepresentation) replaced.currentVersion().representations().getFirst()).sql())
+        .isEqualTo("SELECT id FROM t2");
+
+    // property update
+    replaced.updateProperties().set("k", "v").commit();
+    assertThat(catalog.loadView(id).properties()).containsEntry("k", "v");
+
+    // rename
+    TableIdentifier renamed = TableIdentifier.of(ns, "v2");
+    catalog.renameView(id, renamed);
+    assertThat(catalog.viewExists(id)).isFalse();
+    assertThat(catalog.loadView(renamed).uuid()).isEqualTo(created.uuid());
+    assertThatThrownBy(() -> catalog.renameView(id, TableIdentifier.of(ns, "v3")))
+        .isInstanceOf(NoSuchViewException.class);
+    assertThatThrownBy(() -> catalog.renameView(renamed, TableIdentifier.of("missing", "v3")))
+        .isInstanceOf(NoSuchNamespaceException.class);
+
+    // namespace with a view can't be dropped
+    assertThatThrownBy(() -> catalog.dropNamespace(namespace))
+        .isInstanceOf(NamespaceNotEmptyException.class);
+
+    assertThat(catalog.dropView(renamed)).isTrue();
+    assertThat(catalog.dropView(renamed)).isFalse();
+    assertThat(catalog.listViews(namespace)).isEmpty();
+    catalog.dropNamespace(namespace);
+  }
+
+  @Test
+  public void testViewInNonExistentNamespace() {
+    assertThatThrownBy(() -> createView(TableIdentifier.of(rand(), "v"), "SELECT 1"))
+        .isInstanceOf(NoSuchNamespaceException.class);
+    assertThatThrownBy(() -> catalog.listViews(Namespace.of(rand())))
+        .isInstanceOf(NoSuchNamespaceException.class);
+  }
+
+  @Test
+  public void testListViewsExcludesNestedNamespaces() {
+    String ns = rand();
+    catalog.createNamespace(Namespace.of(ns));
+    catalog.createNamespace(Namespace.of(ns, "child"));
+    TableIdentifier parentView = TableIdentifier.of(ns, "pv");
+    TableIdentifier childView = TableIdentifier.of(Namespace.of(ns, "child"), "cv");
+    createView(parentView, "SELECT 1");
+    createView(childView, "SELECT 2");
+    assertThat(catalog.listViews(Namespace.of(ns))).containsExactly(parentView);
+    assertThat(catalog.listViews(Namespace.of(ns, "child"))).containsExactly(childView);
+  }
+
+  @Test
+  public void testTableViewNameCollision() {
+    String ns = rand();
+    catalog.createNamespace(Namespace.of(ns));
+    TableIdentifier table = TableIdentifier.of(ns, "t");
+    TableIdentifier view = TableIdentifier.of(ns, "v");
+    catalog.createTable(table, SCHEMA);
+    createView(view, "SELECT 1");
+
+    assertThatThrownBy(() -> createView(table, "SELECT 1"))
+        .isInstanceOf(AlreadyExistsException.class)
+        .hasMessageContaining("Table with same name already exists");
+    assertThatThrownBy(() -> catalog.createTable(view, SCHEMA))
+        .isInstanceOf(AlreadyExistsException.class)
+        .hasMessageContaining("View with same name already exists");
+    assertThatThrownBy(() -> catalog.renameView(view, table))
+        .isInstanceOf(AlreadyExistsException.class)
+        .hasMessageContaining("Table already exists");
+    assertThatThrownBy(() -> catalog.renameTable(table, view))
+        .isInstanceOf(AlreadyExistsException.class)
+        .hasMessageContaining("view");
+    assertThatThrownBy(() -> catalog.loadTable(view)).isInstanceOf(NoSuchTableException.class);
+    assertThatThrownBy(() -> catalog.loadView(table)).isInstanceOf(NoSuchViewException.class);
+  }
+
+  @Test
+  public void testViewCreateConcurrentWithTable() {
+    String ns = rand();
+    catalog.createNamespace(Namespace.of(ns));
+    TableIdentifier id = TableIdentifier.of(ns, "x");
+    // a table with the same name sneaks in between the pre-check and the etcd txn
+    preKvtx = kv -> catalog.createTable(id, SCHEMA);
+    // etcd txn guard fails -> CommitFailedException, which the view builder surfaces as
+    // AlreadyExistsException ("created concurrently")
+    assertThatThrownBy(() -> createView(id, "SELECT 1"))
+        .isInstanceOfAny(AlreadyExistsException.class, CommitFailedException.class);
+    assertThat(catalog.viewExists(id)).isFalse();
+    assertThat(catalog.tableExists(id)).isTrue();
+  }
+
+  @Test
+  public void testCatalogExportAndImportWithViews() {
+    String ns = rand();
+    Namespace namespace = Namespace.of(ns);
+    catalog.createNamespace(namespace);
+    TableIdentifier view = TableIdentifier.of(namespace, "v");
+    createView(view, "SELECT 1");
+
+    CatalogSnapshot snapshot = CatalogAdminService.export(catalog, catalog.name(), ns);
+    assertThat(snapshot.tables()).isEmpty();
+    assertThat(snapshot.views()).hasSize(1);
+    assertThat(snapshot.views().getFirst().key()).isEqualTo("v/" + ns + "/v");
+    assertThat(snapshot.views().getFirst().value()).containsKey("metadata_location");
+
+    catalog.dropView(view);
+    catalog.dropNamespace(namespace);
+
+    CatalogImportResult importResult =
+        CatalogAdminService.importSnapshot(catalog, snapshot, false, false);
+    assertThat(importResult.created()).isEqualTo(snapshot.namespaces().size() + 1);
+    assertThat(catalog.listViews(namespace)).containsExactly(view);
+    assertThat(catalog.loadView(view)).isNotNull();
   }
 
   private static String rand() {

@@ -9,6 +9,7 @@
  */
 package com.altinity.ice.cli.internal.catalog;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.List;
 import java.util.Map;
@@ -21,7 +22,8 @@ public record AdminCatalogSnapshot(
     @JsonProperty("catalog_name") String catalogName,
     @JsonProperty("exported_at") String exportedAt,
     List<NamespaceEntry> namespaces,
-    List<TableEntry> tables)
+    List<TableEntry> tables,
+    @JsonInclude(JsonInclude.Include.NON_EMPTY) List<ViewEntry> views)
     implements RESTRequest, RESTResponse {
 
   @Override
@@ -30,4 +32,6 @@ public record AdminCatalogSnapshot(
   public record NamespaceEntry(String key, Map<String, String> value) {}
 
   public record TableEntry(String key, Map<String, String> value) {}
+
+  public record ViewEntry(String key, Map<String, String> value) {}
 }

@@ -37,7 +37,6 @@ import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import org.apache.iceberg.BaseMetastoreCatalog;
 import org.apache.iceberg.BaseMetastoreTableOperations;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.TableMetadata;
@@ -51,16 +50,21 @@ import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NamespaceNotEmptyException;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
+import org.apache.iceberg.exceptions.NoSuchViewException;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.exceptions.RuntimeIOException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.util.LocationUtil;
+import org.apache.iceberg.view.BaseMetastoreViewCatalog;
+import org.apache.iceberg.view.BaseViewOperations;
+import org.apache.iceberg.view.ViewMetadata;
+import org.apache.iceberg.view.ViewOperations;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-public class EtcdCatalog extends BaseMetastoreCatalog implements SupportsNamespaces {
+public class EtcdCatalog extends BaseMetastoreViewCatalog implements SupportsNamespaces {
 
   private static final Logger logger = LoggerFactory.getLogger(EtcdCatalog.class);
 
@@ -68,6 +72,7 @@ public class EtcdCatalog extends BaseMetastoreCatalog implements SupportsNamespa
 
   private static final String NAMESPACE_PREFIX = "n/";
   private static final String TABLE_PREFIX = "t/";
+  private static final String VIEW_PREFIX = "v/";
 
   private final String catalogName;
   private final String warehouseLocation;
@@ -128,6 +133,18 @@ public class EtcdCatalog extends BaseMetastoreCatalog implements SupportsNamespa
    */
   public List<CatalogKv> listAllTableKvs(String namespacePath) {
     String prefix = tablePrefix();
+    if (namespacePath != null && !namespacePath.isBlank()) {
+      prefix = prefix + namespacePath + "/";
+    }
+    return prefixScan(prefix);
+  }
+
+  /**
+   * All view entries under this catalog's {@code v/} prefix. When {@code namespacePath} is set,
+   * only views in that namespace (e.g. {@code flowers} or {@code parent/child}) are included.
+   */
+  public List<CatalogKv> listAllViewKvs(String namespacePath) {
+    String prefix = viewPrefix();
     if (namespacePath != null && !namespacePath.isBlank()) {
       prefix = prefix + namespacePath + "/";
     }
@@ -348,7 +365,9 @@ public class EtcdCatalog extends BaseMetastoreCatalog implements SupportsNamespa
     if (!namespaceExists(namespace)) {
       throw new NoSuchNamespaceException("Namespace does not exist: %s", namespace);
     }
-    if (!listNamespaces(namespace).isEmpty() || !listTables(namespace).isEmpty()) {
+    if (!listNamespaces(namespace).isEmpty()
+        || !listTables(namespace).isEmpty()
+        || !listViews(namespace).isEmpty()) {
       throw new NamespaceNotEmptyException("Cannot drop non-empty namespace: " + namespace);
     }
     // FIXME: child ns/table might have been created since check ^
@@ -529,6 +548,10 @@ public class EtcdCatalog extends BaseMetastoreCatalog implements SupportsNamespa
       throw new AlreadyExistsException(
           "Cannot rename table %s to %s: %s already exists", from, to, to);
     }
+    if (viewExists(to)) {
+      throw new AlreadyExistsException(
+          "Cannot rename table %s to %s: view %s already exists", from, to, to);
+    }
 
     ByteSequence fromKey = byteSeq(tableKey(from));
     GetResponse fromObjRes = unwrap(kv.get(fromKey));
@@ -544,13 +567,132 @@ public class EtcdCatalog extends BaseMetastoreCatalog implements SupportsNamespa
             kvtx()
                 .If(
                     new Cmp(fromKey, Cmp.Op.EQUAL, CmpTarget.version(fromObj.getVersion())),
-                    new Cmp(key, Cmp.Op.EQUAL, CmpTarget.version(0)))
+                    new Cmp(key, Cmp.Op.EQUAL, CmpTarget.version(0)),
+                    new Cmp(byteSeq(viewKey(to)), Cmp.Op.EQUAL, CmpTarget.version(0)))
                 .Then(
                     Op.delete(fromKey, DeleteOption.DEFAULT), Op.put(key, value, PutOption.DEFAULT))
                 .commit());
     if (!txRes.isSucceeded()) {
       throw new CommitFailedException("commit failed");
     }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Views
+  // ---------------------------------------------------------------------------------------------
+
+  @Override
+  protected ViewOperations newViewOps(TableIdentifier identifier) {
+    validateTableIdentifier(identifier);
+    return new EtcdCatalogViewOperations(identifier);
+  }
+
+  @Override
+  public boolean viewExists(TableIdentifier identifier) {
+    ByteSequence key = byteSeq(viewKey(identifier));
+    return unwrap(kv.get(key, GetOption.builder().withCountOnly(true).build())).getCount() > 0;
+  }
+
+  @Override
+  public List<TableIdentifier> listViews(Namespace namespace) {
+    validateNamespace(namespace);
+    if (!namespace.isEmpty() && !namespaceExists(namespace)) {
+      throw new NoSuchNamespaceException("Namespace does not exist: %s", namespace);
+    }
+    String prefix = viewKey(namespace);
+    prefix = prefix.endsWith("/") ? prefix : prefix + "/";
+    int expectedParts = namespace.levels().length + 1;
+    GetResponse res = unwrap(kv.get(byteSeq(prefix), GetOption.builder().isPrefix(true).build()));
+    return res.getKvs().stream()
+        .map(
+            k ->
+                Strings.removePrefix(k.getKey().toString(StandardCharsets.UTF_8), viewPrefix())
+                    .split("/"))
+        // only direct children of the namespace (views of nested namespaces are excluded)
+        .filter(
+            parts ->
+                parts.length == expectedParts
+                    && Arrays.stream(parts).noneMatch(p -> p == null || p.isEmpty()))
+        .map(TableIdentifier::of)
+        .toList();
+  }
+
+  @Override
+  public boolean dropView(TableIdentifier identifier) {
+    validateTableIdentifier(identifier);
+    ByteSequence key = byteSeq(viewKey(identifier));
+    GetResponse res = unwrap(kv.get(key));
+    if (res.getCount() == 0) {
+      return false;
+    }
+    TxnResponse txRes =
+        unwrapCommit(
+            kvtx()
+                .If(
+                    new Cmp(
+                        key, Cmp.Op.EQUAL, CmpTarget.version(res.getKvs().getFirst().getVersion())))
+                .Then(Op.delete(key, DeleteOption.DEFAULT))
+                .commit());
+    if (!txRes.isSucceeded()) {
+      throw new CommitFailedException("commit failed");
+    }
+    // View metadata files are left in place (same behaviour as Iceberg's JdbcCatalog).
+    return true;
+  }
+
+  @Override
+  public void renameView(TableIdentifier from, TableIdentifier to) {
+    validateTableIdentifier(from);
+    validateTableIdentifier(to);
+    ByteSequence fromKey = byteSeq(viewKey(from));
+    GetResponse fromRes = unwrap(kv.get(fromKey));
+    if (fromRes.getCount() == 0) {
+      throw new NoSuchViewException("View does not exist: %s", from);
+    }
+    if (!namespaceExists(to.namespace())) {
+      throw new NoSuchNamespaceException("Namespace does not exist: %s", to.namespace());
+    }
+    if (tableExists(to)) {
+      throw new AlreadyExistsException("Cannot rename %s to %s. Table already exists", from, to);
+    }
+    if (viewExists(to)) {
+      throw new AlreadyExistsException("Cannot rename %s to %s. View already exists", from, to);
+    }
+
+    KeyValue fromObj = fromRes.getKvs().getFirst();
+    ByteSequence value =
+        byteSeq(marshal(unmarshal(fromObj.getValue().toString(StandardCharsets.UTF_8))));
+    ByteSequence toKey = byteSeq(viewKey(to));
+
+    TxnResponse txRes =
+        unwrapCommit(
+            kvtx()
+                .If(
+                    new Cmp(fromKey, Cmp.Op.EQUAL, CmpTarget.version(fromObj.getVersion())),
+                    new Cmp(toKey, Cmp.Op.EQUAL, CmpTarget.version(0)),
+                    new Cmp(byteSeq(tableKey(to)), Cmp.Op.EQUAL, CmpTarget.version(0)))
+                .Then(
+                    Op.delete(fromKey, DeleteOption.DEFAULT),
+                    Op.put(toKey, value, PutOption.DEFAULT))
+                .commit());
+    if (!txRes.isSucceeded()) {
+      throw new CommitFailedException("commit failed");
+    }
+  }
+
+  private String viewKey(Namespace namespace) {
+    return viewPrefix() + namespaceToPath(namespace);
+  }
+
+  private String viewKey(TableIdentifier identifier) {
+    return viewPrefix() + tableIdentifierToPath(identifier);
+  }
+
+  private String viewPrefix() {
+    if ("default".equals(catalogName)) { // consistent with n/ and t/
+      return VIEW_PREFIX;
+    }
+    return catalogName + "/" + VIEW_PREFIX;
   }
 
   @Override
@@ -615,17 +757,26 @@ public class EtcdCatalog extends BaseMetastoreCatalog implements SupportsNamespa
             throw new NoSuchNamespaceException(
                 "Namespace does not exist: %s", tableIdentifier.namespace());
           }
+          if (viewExists(tableIdentifier)) {
+            throw new AlreadyExistsException(
+                "View with same name already exists: %s", tableIdentifier);
+          }
           data =
               Map.of(
                   TABLE_TYPE_PROP, TABLE_TYPE_VALUE, METADATA_LOCATION_PROP, newMetadataLocation);
         }
         ByteSequence value = byteSeq(marshal(data));
+        Cmp keyCmp = new Cmp(key, Cmp.Op.EQUAL, CmpTarget.version(version));
+        // a table must not be created under the name of an existing view
+        Cmp[] cmps =
+            found
+                ? new Cmp[] {keyCmp}
+                : new Cmp[] {
+                  keyCmp,
+                  new Cmp(byteSeq(viewKey(tableIdentifier)), Cmp.Op.EQUAL, CmpTarget.version(0))
+                };
         TxnResponse txRes =
-            unwrapCommit(
-                kvtx()
-                    .If(new Cmp(key, Cmp.Op.EQUAL, CmpTarget.version(version)))
-                    .Then(Op.put(key, value, PutOption.DEFAULT))
-                    .commit());
+            unwrapCommit(kvtx().If(cmps).Then(Op.put(key, value, PutOption.DEFAULT)).commit());
         if (!txRes.isSucceeded()) {
           throw new CommitFailedException("commit failed");
         }
@@ -647,6 +798,120 @@ public class EtcdCatalog extends BaseMetastoreCatalog implements SupportsNamespa
     @Override
     protected String tableName() {
       return tableName;
+    }
+
+    @Override
+    public FileIO io() {
+      return io;
+    }
+  }
+
+  private class EtcdCatalogViewOperations extends BaseViewOperations {
+
+    private static final String VIEW_TYPE_VALUE = "ICEBERG_VIEW";
+
+    private final TableIdentifier viewIdentifier;
+    private final String viewName;
+
+    EtcdCatalogViewOperations(TableIdentifier viewIdentifier) {
+      this.viewIdentifier = viewIdentifier;
+      this.viewName = viewIdentifier.toString();
+    }
+
+    @Override
+    protected void doRefresh() {
+      GetResponse res = unwrap(kv.get(byteSeq(viewKey(viewIdentifier))));
+      if (res.getCount() != 0) {
+        var data = unmarshal(res.getKvs().getFirst().getValue().toString(StandardCharsets.UTF_8));
+        var metadataLocation = data.get(BaseMetastoreTableOperations.METADATA_LOCATION_PROP);
+        if (metadataLocation != null) {
+          refreshFromMetadataLocation(metadataLocation);
+          return;
+        }
+      }
+      disableRefresh();
+    }
+
+    @Override
+    protected void doCommit(ViewMetadata base, ViewMetadata metadata) {
+      boolean newView = base == null;
+      CommitStatus commitStatus = CommitStatus.FAILURE;
+      String newMetadataLocation = writeNewMetadataIfRequired(metadata);
+      try {
+        ByteSequence key = byteSeq(viewKey(viewIdentifier));
+        GetResponse res = unwrap(kv.get(key));
+        boolean found = res.getCount() != 0;
+        long version = 0;
+        Map<String, String> data;
+        if (found) {
+          if (newView) {
+            throw new AlreadyExistsException("View already exists: %s", viewIdentifier);
+          }
+          KeyValue entry = res.getKvs().getFirst();
+          version = entry.getVersion();
+          data = unmarshal(entry.getValue().toString(StandardCharsets.UTF_8));
+          String current = data.get(BaseMetastoreTableOperations.METADATA_LOCATION_PROP);
+          if (current != null && !current.equals(base.metadataFileLocation())) {
+            throw new CommitFailedException(
+                "Cannot commit %s: metadata location has changed from %s to %s",
+                viewIdentifier, base.metadataFileLocation(), current);
+          }
+          data.put(
+              BaseMetastoreTableOperations.PREVIOUS_METADATA_LOCATION_PROP,
+              base.metadataFileLocation());
+          data.put(BaseMetastoreTableOperations.METADATA_LOCATION_PROP, newMetadataLocation);
+        } else {
+          if (!newView) {
+            throw new NoSuchViewException("View does not exist: %s", viewIdentifier);
+          }
+          if (!namespaceExists(viewIdentifier.namespace())) {
+            throw new NoSuchNamespaceException(
+                "Namespace does not exist: %s", viewIdentifier.namespace());
+          }
+          if (tableExists(viewIdentifier)) {
+            throw new AlreadyExistsException(
+                "Table with same name already exists: %s", viewIdentifier);
+          }
+          data =
+              Map.of(
+                  BaseMetastoreTableOperations.TABLE_TYPE_PROP,
+                  VIEW_TYPE_VALUE,
+                  BaseMetastoreTableOperations.METADATA_LOCATION_PROP,
+                  newMetadataLocation);
+        }
+        ByteSequence value = byteSeq(marshal(data));
+        Cmp keyCmp = new Cmp(key, Cmp.Op.EQUAL, CmpTarget.version(version));
+        // a view must not be created under the name of an existing table
+        Cmp[] cmps =
+            found
+                ? new Cmp[] {keyCmp}
+                : new Cmp[] {
+                  keyCmp,
+                  new Cmp(byteSeq(tableKey(viewIdentifier)), Cmp.Op.EQUAL, CmpTarget.version(0))
+                };
+        TxnResponse txRes =
+            unwrapCommit(kvtx().If(cmps).Then(Op.put(key, value, PutOption.DEFAULT)).commit());
+        if (!txRes.isSucceeded()) {
+          throw new CommitFailedException("commit failed");
+        }
+        commitStatus = CommitStatus.SUCCESS;
+      } catch (CommitStateUnknownException e) {
+        commitStatus = CommitStatus.UNKNOWN;
+        throw e;
+      } finally {
+        if (commitStatus == CommitStatus.FAILURE) {
+          try {
+            io.deleteFile(newMetadataLocation);
+          } catch (RuntimeException e) {
+            logger.error("Failed to cleanup metadata file at {}", newMetadataLocation, e);
+          }
+        }
+      }
+    }
+
+    @Override
+    protected String viewName() {
+      return viewName;
     }
 
     @Override

@@ -17,12 +17,15 @@ import com.altinity.ice.cli.internal.cmd.CatalogImport;
 import com.altinity.ice.cli.internal.cmd.Check;
 import com.altinity.ice.cli.internal.cmd.CreateNamespace;
 import com.altinity.ice.cli.internal.cmd.CreateTable;
+import com.altinity.ice.cli.internal.cmd.CreateView;
 import com.altinity.ice.cli.internal.cmd.Delete;
 import com.altinity.ice.cli.internal.cmd.DeleteNamespace;
 import com.altinity.ice.cli.internal.cmd.DeleteTable;
+import com.altinity.ice.cli.internal.cmd.DeleteView;
 import com.altinity.ice.cli.internal.cmd.Describe;
 import com.altinity.ice.cli.internal.cmd.DescribeMetadata;
 import com.altinity.ice.cli.internal.cmd.DescribeParquet;
+import com.altinity.ice.cli.internal.cmd.DescribeView;
 import com.altinity.ice.cli.internal.cmd.Files;
 import com.altinity.ice.cli.internal.cmd.Insert;
 import com.altinity.ice.cli.internal.cmd.InsertWatch;
@@ -31,6 +34,8 @@ import com.altinity.ice.cli.internal.cmd.ListNamespaces;
 import com.altinity.ice.cli.internal.cmd.ListPartitions;
 import com.altinity.ice.cli.internal.cmd.ListSnapshots;
 import com.altinity.ice.cli.internal.cmd.ListTables;
+import com.altinity.ice.cli.internal.cmd.ListViews;
+import com.altinity.ice.cli.internal.cmd.RenameView;
 import com.altinity.ice.cli.internal.cmd.Scan;
 import com.altinity.ice.cli.internal.config.Config;
 import com.altinity.ice.cli.internal.iceberg.rest.RESTCatalogFactory;
@@ -52,7 +57,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Scanner;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -913,7 +920,7 @@ public final class Main {
 
   @CommandLine.Command(
       name = "catalog-export",
-      description = "Export catalog registry (namespaces and tables) via REST admin API.")
+      description = "Export catalog registry (namespaces, tables and views) via REST admin API.")
   void catalogExport(
       @CommandLine.Option(
               names = {"-o", "--output"},
@@ -921,7 +928,7 @@ public final class Main {
           String output,
       @CommandLine.Option(
               names = "--namespace",
-              description = "Export only this namespace and its tables (e.g. flowers)")
+              description = "Export only this namespace and its tables/views (e.g. flowers)")
           String namespace)
       throws IOException {
     try (CatalogAdminClient client = createCatalogAdminClient(this.configFile())) {
@@ -1018,6 +1025,160 @@ public final class Main {
     try (RESTCatalog catalog = loadCatalog()) {
       ListTables.run(catalog, Namespace.of(split), json);
     }
+  }
+
+  @CommandLine.Command(name = "create-view", description = "Create view.")
+  void createView(
+      @CommandLine.Parameters(
+              arity = "1",
+              paramLabel = "<name>",
+              description = "View name (e.g. ns1.view1)")
+          String name,
+      @CommandLine.Option(
+              names = {"--sql"},
+              required = true,
+              description = "View query (e.g. \"SELECT id, name FROM ns1.table1\")")
+          String sql,
+      @CommandLine.Option(
+              names = {"--dialect"},
+              required = true,
+              description = "SQL dialect of --sql (e.g. spark, trino, clickhouse)")
+          String dialect,
+      @CommandLine.Option(
+              names = {"--schema"},
+              required = true,
+              description =
+                  "Schema of the query result as JSON, e.g."
+                      + " [{\"name\":\"id\",\"type\":\"long\",\"required\":true}]"
+                      + " (same format as create-table --schema)")
+          String schemaJson,
+      @CommandLine.Option(
+              names = {"--default-namespace"},
+              description =
+                  "Namespace used to resolve unqualified identifiers in --sql"
+                      + " (defaults to the view's namespace)")
+          String defaultNamespace,
+      @CommandLine.Option(
+              names = {"--location"},
+              description = "View location (defaults to $warehouse/$namespace/$view)")
+          String location,
+      @CommandLine.Option(
+              names = {"--property"},
+              paramLabel = "<key=value>",
+              description = "View property (repeatable)")
+          Map<String, String> properties,
+      @CommandLine.Option(
+              names = {"-p"},
+              description = "Create view if not exists")
+          boolean createIfNotExists,
+      @CommandLine.Option(
+              names = {"--replace"},
+              description = "Replace view if it exists (adds a new view version)")
+          boolean replace)
+      throws IOException {
+    if (createIfNotExists && replace) {
+      throw new IllegalArgumentException("-p and --replace are mutually exclusive");
+    }
+    CreateView.Mode mode =
+        replace
+            ? CreateView.Mode.CREATE_OR_REPLACE
+            : createIfNotExists ? CreateView.Mode.CREATE_IF_NOT_EXISTS : CreateView.Mode.CREATE;
+    try (RESTCatalog catalog = loadCatalog()) {
+      CreateView.run(
+          catalog,
+          TableIdentifier.parse(name),
+          IceSchemaParser.parse(schemaJson),
+          dialect,
+          sql,
+          Strings.isNullOrEmpty(defaultNamespace) ? null : parseNamespace(defaultNamespace),
+          location,
+          properties == null ? Map.of() : new LinkedHashMap<>(properties),
+          mode);
+    }
+  }
+
+  @CommandLine.Command(name = "describe-view", description = "Describe view.")
+  void describeView(
+      @CommandLine.Parameters(
+              arity = "1",
+              paramLabel = "<name>",
+              description = "View name (e.g. ns1.view1)")
+          String name,
+      @CommandLine.Option(
+              names = {"--json"},
+              description = "Output JSON instead of YAML")
+          boolean json)
+      throws IOException {
+    try (RESTCatalog catalog = loadCatalog()) {
+      DescribeView.run(catalog, TableIdentifier.parse(name), json);
+    }
+  }
+
+  @CommandLine.Command(name = "list-views", description = "List views in a namespace.")
+  void listViews(
+      @CommandLine.Parameters(
+              arity = "1",
+              paramLabel = "<namespace>",
+              description = "Namespace to list views from (e.g. parent_ns.child_ns)")
+          String namespaceName,
+      @CommandLine.Option(
+              names = {"--json"},
+              description = "Output JSON instead of YAML")
+          boolean json)
+      throws IOException {
+    Namespace namespace = parseNamespace(namespaceName);
+    try (RESTCatalog catalog = loadCatalog()) {
+      ListViews.run(catalog, namespace, json);
+    }
+  }
+
+  @CommandLine.Command(name = "rename-view", description = "Rename view.")
+  void renameView(
+      @CommandLine.Parameters(
+              index = "0",
+              paramLabel = "<from>",
+              description = "Current view name (e.g. ns1.view1)")
+          String from,
+      @CommandLine.Parameters(
+              index = "1",
+              paramLabel = "<to>",
+              description = "New view name (e.g. ns1.view2)")
+          String to)
+      throws IOException {
+    try (RESTCatalog catalog = loadCatalog()) {
+      RenameView.run(catalog, TableIdentifier.parse(from), TableIdentifier.parse(to));
+    }
+  }
+
+  @CommandLine.Command(name = "delete-view", description = "Delete view.")
+  void deleteView(
+      @CommandLine.Parameters(
+              arity = "1",
+              paramLabel = "<name>",
+              description = "View name (e.g. ns1.view1)")
+          String name,
+      @CommandLine.Option(
+              names = {"-p"},
+              description = "Ignore not found")
+          boolean ignoreNotFound)
+      throws IOException {
+    try (RESTCatalog catalog = loadCatalog()) {
+      DeleteView.run(catalog, TableIdentifier.parse(name), ignoreNotFound);
+    }
+  }
+
+  private static Namespace parseNamespace(String name) {
+    if (name == null || name.isEmpty()) {
+      throw new IllegalArgumentException("Namespace name is required");
+    }
+    String[] split = name.split("[.]");
+    for (String level : split) {
+      if (level.isEmpty()) {
+        throw new IllegalArgumentException(
+            "Invalid namespace name: '.' cannot separate empty names");
+      }
+    }
+    return Namespace.of(split);
   }
 
   @CommandLine.Command(name = "delete", description = "Delete data from catalog.")

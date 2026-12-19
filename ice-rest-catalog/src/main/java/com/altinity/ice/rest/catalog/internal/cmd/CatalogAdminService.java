@@ -42,8 +42,18 @@ public final class CatalogAdminService {
       tables.add(new CatalogSnapshot.TableEntry(kv.key(), parseJsonMap(kv.value())));
     }
 
+    List<CatalogSnapshot.ViewEntry> views = new ArrayList<>();
+    for (EtcdCatalog.CatalogKv kv : etcdCatalog.listAllViewKvs(namespaceFilter)) {
+      views.add(new CatalogSnapshot.ViewEntry(kv.key(), parseJsonMap(kv.value())));
+    }
+
     return new CatalogSnapshot(
-        CatalogSnapshot.CURRENT_VERSION, catalogName, Instant.now().toString(), namespaces, tables);
+        CatalogSnapshot.CURRENT_VERSION,
+        catalogName,
+        Instant.now().toString(),
+        namespaces,
+        tables,
+        views);
   }
 
   public static CatalogImportResult importSnapshot(
@@ -76,6 +86,18 @@ public final class CatalogAdminService {
     }
     if (snapshot.tables() != null) {
       for (CatalogSnapshot.TableEntry entry : snapshot.tables()) {
+        EtcdCatalog.PutCatalogKvResult result =
+            etcdCatalog.putCatalogKv(entry.key(), marshal(entry.value()), overwrite, dryRun);
+        switch (result) {
+          case CREATED -> created++;
+          case SKIPPED -> skipped++;
+          case OVERWRITTEN -> overwritten++;
+        }
+      }
+    }
+
+    if (snapshot.views() != null) {
+      for (CatalogSnapshot.ViewEntry entry : snapshot.views()) {
         EtcdCatalog.PutCatalogKvResult result =
             etcdCatalog.putCatalogKv(entry.key(), marshal(entry.value()), overwrite, dryRun);
         switch (result) {
